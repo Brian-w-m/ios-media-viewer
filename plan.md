@@ -579,9 +579,23 @@ The selected folder path is displayed in the UI. The desktop window has not yet 
 - [x] Added a bundled SQLite migration and local database under application data.
 - [x] Added idempotent upserts and safe stale-entry pruning only after a complete scan.
 - [x] Added cancellation; cancelling rolls back the index update and preserves the previous index.
+- [x] Added same-directory/same-stem AAE and image/video candidate relationships.
+- [x] Kept AAE and possible Live Photo relationships explicitly unconfirmed in scan results.
 - [ ] Exercise scanning and cancellation in the desktop app and inspect the resulting local index.
 - [ ] Add deterministic scanner/database tests when test work is requested.
 
 The scanner only reads source paths. Index writes go to the app-local database. Incomplete scans preserve prior index rows so permission failures cannot delete previously indexed items.
 
-Next: build-check this increment and exercise it on a small approved folder, then continue metadata and thumbnail work after the codec/packaging spike.
+### Milestone 3 — Asset relationships and AAE status (in progress)
+
+- [x] Added a versioned SQLite migration for candidate file relationships.
+- [x] Match AAE sidecars and image/video pairs only inside the same directory with the same stem.
+- [x] Report candidate counts and state that AAE edits are not reproduced.
+- [x] Expose candidate AAE and Live Photo labels beside each indexed item.
+- [ ] Add rendered-edit matching and safe AAE metadata inspection.
+
+No relationship is confirmed from filenames alone. AAE payloads are not parsed and rendered exports are not yet associated.
+
+The initial index view pages 100 rows at a time and shows filenames plus relationship status. It does not display thumbnails or open media yet.
+
+Next: build-check this increment and exercise it on a small approved folder, then expose asset details before moving into metadata and thumbnails.

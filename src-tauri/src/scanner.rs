@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -8,7 +9,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -34,9 +35,22 @@ pub struct ScanSummary {
     media_files: usize,
     sidecars: usize,
     other_files: usize,
+    aae_candidates: usize,
+    live_photo_candidates: usize,
     skipped: usize,
     cancelled: bool,
     partial: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetSummary {
+    id: i64,
+    display_name: String,
+    media_type: String,
+    extension: String,
+    has_aae_candidate: bool,
+    has_live_photo_candidate: bool,
 }
 
 struct DiscoveredFile {
@@ -47,6 +61,13 @@ struct DiscoveredFile {
     role: &'static str,
     size: i64,
     modified_at: Option<i64>,
+}
+
+struct IndexedFile {
+    id: i64,
+    path: PathBuf,
+    media_type: Option<String>,
+    role: String,
 }
 
 #[tauri::command]
@@ -98,6 +119,71 @@ pub fn cancel_scan(state: State<'_, ScanControl>) -> bool {
     } else {
         false
     }
+}
+
+#[tauri::command]
+pub async fn list_library_assets(
+    app: AppHandle,
+    path: String,
+    offset: usize,
+) -> Result<Vec<AssetSummary>, String> {
+    let root = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve library folder: {e}"))?;
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Cannot find the application data folder: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = Connection::open(data_dir.join("library.sqlite3")).map_err(|e| e.to_string())?;
+        let root = root
+            .to_str()
+            .ok_or("Folder path cannot be represented as Unicode")?;
+        let Some(library_id) = db
+            .query_row(
+                "SELECT id FROM libraries WHERE root_path = ?1",
+                [root],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut statement = db
+            .prepare(
+                "SELECT a.id, a.display_name, a.media_type, f.extension,
+                    EXISTS(SELECT 1 FROM file_relationships r
+                           WHERE r.related_file_id = f.id AND r.relationship_type = 'aae_sidecar'),
+                    EXISTS(SELECT 1 FROM file_relationships r
+                           WHERE (r.source_file_id = f.id OR r.related_file_id = f.id)
+                             AND r.relationship_type = 'live_photo')
+             FROM assets a JOIN files f ON f.asset_id = a.id
+             WHERE a.library_id = ?1
+             ORDER BY a.display_name COLLATE NOCASE, a.id
+             LIMIT 101 OFFSET ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map(
+                params![library_id, i64::try_from(offset).unwrap_or(i64::MAX)],
+                |row| {
+                    Ok(AssetSummary {
+                        id: row.get(0)?,
+                        display_name: row.get(1)?,
+                        media_type: row.get(2)?,
+                        extension: row.get(3)?,
+                        has_aae_candidate: row.get(4)?,
+                        has_live_photo_candidate: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn scan(root: PathBuf, app: AppHandle, cancelled: Arc<AtomicBool>) -> Result<ScanSummary, String> {
@@ -264,6 +350,8 @@ fn scan(root: PathBuf, app: AppHandle, cancelled: Arc<AtomicBool>) -> Result<Sca
                 )
                 .map_err(|e| e.to_string())?;
         }
+        let (aae_candidates, live_photo_candidates) =
+            rebuild_candidates(&transaction, library_id).map_err(|e| e.to_string())?;
         transaction
             .execute(
                 "UPDATE libraries SET last_scan_at = unixepoch(), scan_status = ?1 WHERE id = ?2",
@@ -272,7 +360,7 @@ fn scan(root: PathBuf, app: AppHandle, cancelled: Arc<AtomicBool>) -> Result<Sca
             .map_err(|e| e.to_string())?;
         transaction.commit().map_err(|e| e.to_string())?;
         let indexed_files = files.len();
-        let result = summary(
+        let mut result = summary(
             &root_text,
             indexed_files,
             media_files,
@@ -282,6 +370,8 @@ fn scan(root: PathBuf, app: AppHandle, cancelled: Arc<AtomicBool>) -> Result<Sca
             false,
             partial,
         );
+        result.aae_candidates = aae_candidates;
+        result.live_photo_candidates = live_photo_candidates;
         Ok(result)
     })();
     if result.is_err() {
@@ -402,6 +492,79 @@ fn classify(extension: &str) -> (Option<&'static str>, &'static str) {
     }
 }
 
+fn rebuild_candidates(
+    transaction: &rusqlite::Transaction<'_>,
+    library_id: i64,
+) -> rusqlite::Result<(usize, usize)> {
+    transaction.execute(
+        "DELETE FROM file_relationships
+         WHERE source_file_id IN (SELECT id FROM files WHERE library_id = ?1)
+            OR related_file_id IN (SELECT id FROM files WHERE library_id = ?1)",
+        [library_id],
+    )?;
+    let mut statement = transaction
+        .prepare("SELECT id, path, media_type, file_role FROM files WHERE library_id = ?1")?;
+    let rows = statement.query_map([library_id], |row| {
+        Ok(IndexedFile {
+            id: row.get(0)?,
+            path: PathBuf::from(row.get::<_, String>(1)?),
+            media_type: row.get(2)?,
+            role: row.get(3)?,
+        })
+    })?;
+    let mut groups: HashMap<(PathBuf, String), Vec<IndexedFile>> = HashMap::new();
+    for row in rows {
+        let file = row?;
+        let Some(stem) = file.path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let parent = file.path.parent().unwrap_or(Path::new("")).to_path_buf();
+        groups
+            .entry((parent, stem.to_lowercase()))
+            .or_default()
+            .push(file);
+    }
+    drop(statement);
+
+    let mut aae_candidates = 0;
+    let mut live_photo_candidates = 0;
+    for group in groups.values() {
+        let sidecars: Vec<_> = group
+            .iter()
+            .filter(|file| file.role == "adjustment_sidecar")
+            .collect();
+        let images: Vec<_> = group
+            .iter()
+            .filter(|file| file.media_type.as_deref() == Some("image"))
+            .collect();
+        let videos: Vec<_> = group
+            .iter()
+            .filter(|file| file.media_type.as_deref() == Some("video"))
+            .collect();
+        for sidecar in sidecars {
+            for media in images.iter().chain(&videos) {
+                transaction.execute(
+                    "INSERT INTO file_relationships(source_file_id, related_file_id, relationship_type)
+                     VALUES (?1, ?2, 'aae_sidecar')",
+                    params![sidecar.id, media.id],
+                )?;
+                aae_candidates += 1;
+            }
+        }
+        for image in &images {
+            for video in &videos {
+                transaction.execute(
+                    "INSERT INTO file_relationships(source_file_id, related_file_id, relationship_type)
+                     VALUES (?1, ?2, 'live_photo')",
+                    params![image.id, video.id],
+                )?;
+                live_photo_candidates += 1;
+            }
+        }
+    }
+    Ok((aae_candidates, live_photo_candidates))
+}
+
 fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -458,8 +621,24 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         )?;
         tx.pragma_update(None, "user_version", 1)?;
         tx.commit()?;
-    } else if version != 1 {
+    } else if version > 2 {
         return Err(rusqlite::Error::InvalidQuery);
+    }
+    let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == 1 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE file_relationships (
+               source_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+               related_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+               relationship_type TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'candidate',
+               PRIMARY KEY(source_file_id, related_file_id, relationship_type)
+             );
+             CREATE INDEX file_relationships_related ON file_relationships(related_file_id);
+             PRAGMA user_version = 2;",
+        )?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -483,5 +662,7 @@ fn summary(
         skipped,
         cancelled,
         partial,
+        aae_candidates: 0,
+        live_photo_candidates: 0,
     }
 }

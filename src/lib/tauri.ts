@@ -15,9 +15,20 @@ export type ScanSummary = {
   mediaFiles: number;
   sidecars: number;
   otherFiles: number;
+  aaeCandidates: number;
+  livePhotoCandidates: number;
   skipped: number;
   cancelled: boolean;
   partial: boolean;
+};
+
+export type IndexedAsset = {
+  id: number;
+  displayName: string;
+  mediaType: "image" | "video";
+  extension: string;
+  hasAaeCandidate: boolean;
+  hasLivePhotoCandidate: boolean;
 };
 
 export async function chooseLibraryFolder(): Promise<string | null> {
@@ -36,4 +47,8 @@ export async function scanLibrary(path: string, onProgress: (progress: ScanProgr
 
 export function cancelLibraryScan(): Promise<boolean> {
   return invoke<boolean>("cancel_scan");
+}
+
+export function listLibraryAssets(path: string, offset: number): Promise<IndexedAsset[]> {
+  return invoke<IndexedAsset[]>("list_library_assets", { path, offset });
 }

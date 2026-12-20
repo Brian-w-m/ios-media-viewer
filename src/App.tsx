@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { cancelLibraryScan, chooseLibraryFolder, scanLibrary, type ScanProgress, type ScanSummary } from "./lib/tauri";
+import { cancelLibraryScan, chooseLibraryFolder, listLibraryAssets, scanLibrary, type IndexedAsset, type ScanProgress, type ScanSummary } from "./lib/tauri";
 import "./App.css";
 
 function App() {
@@ -10,6 +10,9 @@ function App() {
   const [cancelling, setCancelling] = useState(false);
   const [progress, setProgress] = useState<ScanProgress>({ examined: 0, mediaFiles: 0, sidecars: 0, skipped: 0 });
   const [summary, setSummary] = useState<ScanSummary | null>(null);
+  const [assets, setAssets] = useState<IndexedAsset[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   async function addFolder() {
     setChoosing(true);
@@ -19,6 +22,8 @@ function App() {
       if (selected) {
         setFolder(selected);
         setSummary(null);
+        setAssets([]);
+        setHasMore(false);
         setProgress({ examined: 0, mediaFiles: 0, sidecars: 0, skipped: 0 });
       }
     } catch (cause) {
@@ -34,14 +39,34 @@ function App() {
     setCancelling(false);
     setError(null);
     setSummary(null);
+    setAssets([]);
+    setHasMore(false);
     setProgress({ examined: 0, mediaFiles: 0, sidecars: 0, skipped: 0 });
     try {
-      setSummary(await scanLibrary(folder, setProgress));
+      const result = await scanLibrary(folder, setProgress);
+      setSummary(result);
+      const firstPage = await listLibraryAssets(folder, 0);
+      setAssets(firstPage.slice(0, 100));
+      setHasMore(firstPage.length > 100);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The folder could not be scanned.");
     } finally {
       setScanning(false);
       setCancelling(false);
+    }
+  }
+
+  async function loadMore() {
+    if (!folder || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const nextPage = await listLibraryAssets(folder, assets.length);
+      setAssets((current) => [...current, ...nextPage.slice(0, 100)]);
+      setHasMore(nextPage.length > 100);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load more indexed items.");
+    } finally {
+      setLoadingMore(false);
     }
   }
 
@@ -106,9 +131,39 @@ function App() {
               ) : summary ? (
                 <div className="scan-panel" role="status">
                   <strong>{summary.cancelled ? "Scan cancelled" : summary.partial ? "Scan finished with some unreadable items" : "Scan complete"}</strong>
-                  <div className="scan-counts">{summary.mediaFiles.toLocaleString()} photos and videos · {summary.sidecars.toLocaleString()} AAE sidecars · {summary.otherFiles.toLocaleString()} other files</div>
+                  <div className="scan-counts">{summary.indexedFiles.toLocaleString()} files indexed · {summary.mediaFiles.toLocaleString()} photos and videos · {summary.sidecars.toLocaleString()} AAE sidecars · {summary.otherFiles.toLocaleString()} other files</div>
+                  {(summary.aaeCandidates > 0 || summary.livePhotoCandidates > 0) && (
+                    <div className="scan-note">
+                      {summary.aaeCandidates > 0 && `${summary.aaeCandidates.toLocaleString()} possible AAE sidecar matches. `}
+                      {summary.livePhotoCandidates > 0 && `${summary.livePhotoCandidates.toLocaleString()} possible Live Photo pairs; unconfirmed.`}
+                    </div>
+                  )}
+                  {summary.aaeCandidates > 0 && <div className="scan-note">AAE edits are not reproduced.</div>}
                   {summary.partial && <div className="scan-note">{summary.skipped} items were skipped. Existing entries were kept because the scan was incomplete.</div>}
                   {summary.cancelled && <div className="scan-note">The previous index was kept.</div>}
+                  {assets.length > 0 ? (
+                    <section className="asset-list-section" aria-label="Indexed media">
+                      <h2>Indexed media</h2>
+                      <ul className="asset-list">
+                        {assets.map((asset) => (
+                          <li key={asset.id} className="asset-row">
+                            <span className={`asset-icon ${asset.mediaType}`} aria-hidden="true">{asset.mediaType === "video" ? "▶" : "▧"}</span>
+                            <div className="asset-main">
+                              <strong>{asset.displayName}</strong>
+                              <span>{asset.mediaType === "video" ? "Video" : "Photo"} · {asset.extension.toUpperCase()}</span>
+                              <div className="asset-badges">
+                                {asset.hasAaeCandidate && <span className="asset-badge aae">AAE sidecar candidate · edit not rendered</span>}
+                                {asset.hasLivePhotoCandidate && <span className="asset-badge live">Possible Live Photo · unconfirmed</span>}
+                              </div>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                      {hasMore && <button className="secondary-button load-more" type="button" onClick={loadMore} disabled={loadingMore}>{loadingMore ? "Loading…" : "Load more"}</button>}
+                    </section>
+                  ) : !summary.cancelled ? (
+                    <p className="no-assets">No supported photos or videos were found in this folder.</p>
+                  ) : null}
                   <button className="secondary-button" type="button" onClick={startScan}>Scan again</button>
                 </div>
               ) : (
