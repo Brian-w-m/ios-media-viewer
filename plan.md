@@ -567,9 +567,21 @@ The media folder is an approved read-only sample source. Do not write to it, mov
 - [x] Added the Tauri 2, React, TypeScript, and Vite application shell.
 - [x] Added the native folder picker and typed picker wrapper.
 - [x] Added an empty state, folder selection feedback, and picker error state.
-- [ ] Launch and exercise the native picker in the desktop window.
-- [ ] Add scan progress after the scanner exists.
+- [x] Added scan progress and cancellation controls to the UI.
+- [ ] Launch and exercise the native picker and scan flow in the desktop window.
 
-The selected folder path is displayed in the UI but is not persisted or scanned yet. Current validation: `npm run build`, `cargo check --manifest-path src-tauri/Cargo.toml`, and `cargo fmt --manifest-path src-tauri/Cargo.toml --check` pass. The desktop window has not yet been launched.
+The selected folder path is displayed in the UI. The desktop window has not yet been launched.
 
-Next: validate the desktop picker interaction, then complete the Milestone 0 media and packaging decisions before adding scanning or codec dependencies.
+### Milestone 2 — Scanner, classification, and SQLite index (in progress)
+
+- [x] Added recursive Rust discovery for images, videos, AAE sidecars, and other files.
+- [x] Skip symlinks/reparse points and keep per-file/folder errors from aborting the scan.
+- [x] Added a bundled SQLite migration and local database under application data.
+- [x] Added idempotent upserts and safe stale-entry pruning only after a complete scan.
+- [x] Added cancellation; cancelling rolls back the index update and preserves the previous index.
+- [ ] Exercise scanning and cancellation in the desktop app and inspect the resulting local index.
+- [ ] Add deterministic scanner/database tests when test work is requested.
+
+The scanner only reads source paths. Index writes go to the app-local database. Incomplete scans preserve prior index rows so permission failures cannot delete previously indexed items.
+
+Next: build-check this increment and exercise it on a small approved folder, then continue metadata and thumbnail work after the codec/packaging spike.
