@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Cursor,
+    io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -26,8 +26,143 @@ pub struct AssetPreview {
     height: u32,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetImage {
+    path: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetVideo {
+    path: String,
+    duration_ms: Option<u64>,
+}
+
 #[tauri::command]
-pub async fn get_asset_video_path(app: AppHandle, asset_id: i64) -> Result<String, String> {
+pub async fn get_asset_image_path(app: AppHandle, asset_id: i64) -> Result<AssetImage, String> {
+    if asset_id <= 0 {
+        return Err("Invalid media item.".into());
+    }
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Cannot find the application data folder: {e}"))?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Cannot find the application cache folder: {e}"))?
+        .join("full-resolution");
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = Connection::open(data_dir.join("library.sqlite3")).map_err(|e| e.to_string())?;
+        let record: Option<(String, String, i64, Option<i64>, String)> = db
+            .query_row(
+                "SELECT a.media_type, f.path, f.size_bytes, f.modified_at, l.root_path
+                 FROM assets a JOIN files f ON f.asset_id = a.id
+                 JOIN libraries l ON l.id = a.library_id WHERE a.id = ?1",
+                [asset_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((media_type, path, indexed_size, indexed_modified, root)) = record else {
+            return Err("This media item is no longer indexed.".into());
+        };
+        if media_type != "image" {
+            return Err("This item is not a photo.".into());
+        }
+        let source = PathBuf::from(path);
+        let metadata = fs::symlink_metadata(&source)
+            .map_err(|_| "The source image is unavailable. Rescan the folder.")?;
+        if !metadata.is_file()
+            || is_reparse_point(&metadata)
+            || indexed_size < 0
+            || metadata.len() != indexed_size as u64
+            || metadata.len() > MAX_SOURCE_BYTES
+        {
+            return Err("The source image changed or is unavailable. Rescan the folder.".into());
+        }
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok());
+        if modified != indexed_modified {
+            return Err("The source image changed. Rescan the folder.".into());
+        }
+        let canonical_source = source
+            .canonicalize()
+            .map_err(|_| "The source image is unavailable.")?;
+        let canonical_root = Path::new(&root)
+            .canonicalize()
+            .map_err(|_| "The library folder is unavailable.")?;
+        if !canonical_source.starts_with(&canonical_root) {
+            return Err("The source image is outside the selected library.".into());
+        }
+        let extension = canonical_source
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (display_path, width, height) = if extension == "heic" || extension == "heif" {
+            fs::create_dir_all(&cache_dir)
+                .map_err(|e| format!("Cannot create image cache: {e}"))?;
+            let cache_path = cache_dir.join(format!(
+                "asset-{asset_id}-{indexed_size}-{}.png",
+                modified.unwrap_or_default()
+            ));
+            let dimensions = if cache_path.is_file() {
+                image_dimensions(&cache_path).ok()
+            } else {
+                None
+            };
+            let (width, height) = if let Some(dimensions) = dimensions {
+                dimensions
+            } else {
+                let image = decode_heic(&canonical_source)?;
+                let (width, height) = (image.width(), image.height());
+                let mut file = fs::File::create(&cache_path)
+                    .map_err(|e| format!("Cannot cache full-resolution image: {e}"))?;
+                image
+                    .write_to(&mut file, ImageFormat::Png)
+                    .map_err(|e| format!("Cannot encode full-resolution image: {e}"))?;
+                dimensions_update(&db, asset_id, width, height)?;
+                (width, height)
+            };
+            (cache_path, width, height)
+        } else {
+            let (width, height) = image_dimensions(&canonical_source)?;
+            (canonical_source, width, height)
+        };
+        app.asset_protocol_scope()
+            .allow_file(&display_path)
+            .map_err(|e| format!("Cannot open this photo safely: {e}"))?;
+        let path = display_path
+            .to_str()
+            .ok_or("Image path cannot be represented as Unicode")?
+            .to_owned();
+        Ok(AssetImage {
+            path,
+            width,
+            height,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_asset_video_path(app: AppHandle, asset_id: i64) -> Result<AssetVideo, String> {
     if asset_id <= 0 {
         return Err("Invalid media item.".into());
     }
@@ -90,10 +225,14 @@ pub async fn get_asset_video_path(app: AppHandle, asset_id: i64) -> Result<Strin
     app.asset_protocol_scope()
         .allow_file(&canonical_source)
         .map_err(|e| format!("Cannot open this video safely: {e}"))?;
-    canonical_source
+    let path = canonical_source
         .to_str()
         .map(str::to_owned)
-        .ok_or_else(|| "Video path cannot be represented as Unicode".into())
+        .ok_or_else(|| "Video path cannot be represented as Unicode".to_string())?;
+    Ok(AssetVideo {
+        path,
+        duration_ms: read_movie_duration(&canonical_source).ok(),
+    })
 }
 
 #[tauri::command]
@@ -232,6 +371,160 @@ fn create_thumbnail(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((png.into_inner(), width, height))
 }
 
+fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let reader = ImageReader::open(path)
+        .and_then(ImageReader::with_guessed_format)
+        .map_err(|e| format!("Cannot inspect image: {e}"))?;
+    let dimensions = reader
+        .into_dimensions()
+        .map_err(|e| format!("Cannot read image dimensions: {e}"))?;
+    validate_dimensions(dimensions.0, dimensions.1)?;
+    Ok(dimensions)
+}
+
+fn dimensions_update(
+    db: &Connection,
+    asset_id: i64,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE assets SET width = ?1, height = ?2 WHERE id = ?3",
+        params![width, height, asset_id],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn read_movie_duration(path: &Path) -> Result<u64, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("Cannot read video metadata: {e}"))?;
+    let file_size = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut offset = 0;
+    let mut movie_header = None;
+    let mut atoms = 0;
+    while let Some(atom) = read_atom(&mut file, offset, file_size)? {
+        atoms += 1;
+        if atoms > 100_000 {
+            return Err("Video container contains too many top-level atoms".into());
+        }
+        if atom.kind == *b"moov" {
+            movie_header = find_movie_header(&mut file, atom.payload_start, atom.end)?;
+            break;
+        }
+        offset = atom.end;
+    }
+    let (payload_start, end) = movie_header.ok_or("Video duration metadata is unavailable")?;
+    file.seek(SeekFrom::Start(payload_start))
+        .map_err(|e| e.to_string())?;
+    let mut version_flags = [0; 4];
+    file.read_exact(&mut version_flags)
+        .map_err(|_| "Video duration metadata is truncated")?;
+    let version = version_flags[0];
+    let required = match version {
+        0 => 20,
+        1 => 32,
+        _ => return Err("Unknown video duration metadata version".into()),
+    };
+    if end.saturating_sub(payload_start) < required {
+        return Err("Video duration metadata is truncated".into());
+    }
+    let (timescale, duration) = match version {
+        0 => {
+            file.seek(SeekFrom::Current(8)).map_err(|e| e.to_string())?;
+            let timescale = read_u32(&mut file)? as u64;
+            let duration = read_u32(&mut file)? as u64;
+            (timescale, duration)
+        }
+        1 => {
+            file.seek(SeekFrom::Current(16))
+                .map_err(|e| e.to_string())?;
+            let timescale = read_u32(&mut file)? as u64;
+            let duration = read_u64(&mut file)?;
+            (timescale, duration)
+        }
+        _ => unreachable!(),
+    };
+    if timescale == 0 {
+        return Err("Video duration metadata is invalid".into());
+    }
+    u64::try_from((duration as u128) * 1000 / timescale as u128)
+        .map_err(|_| "Video duration is out of range".into())
+}
+
+struct Atom {
+    kind: [u8; 4],
+    payload_start: u64,
+    end: u64,
+}
+
+fn read_atom(file: &mut fs::File, offset: u64, parent_end: u64) -> Result<Option<Atom>, String> {
+    if offset == parent_end {
+        return Ok(None);
+    }
+    if parent_end.saturating_sub(offset) < 8 {
+        return Err("Video container has a truncated atom header".into());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut header = [0; 8];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as u64;
+    let kind = header[4..8].try_into().unwrap();
+    let (size, header_size) = if size == 1 {
+        if parent_end.saturating_sub(offset) < 16 {
+            return Err("Video container has a truncated extended atom header".into());
+        }
+        let size = read_u64(file)?;
+        (size, 16)
+    } else if size == 0 {
+        (parent_end - offset, 8)
+    } else {
+        (size, 8)
+    };
+    let end = offset
+        .checked_add(size)
+        .ok_or("Video container atom size overflow")?;
+    if size < header_size || end > parent_end {
+        return Err("Video container has an invalid atom size".into());
+    }
+    Ok(Some(Atom {
+        kind,
+        payload_start: offset + header_size,
+        end,
+    }))
+}
+
+fn find_movie_header(
+    file: &mut fs::File,
+    mut offset: u64,
+    end: u64,
+) -> Result<Option<(u64, u64)>, String> {
+    let mut atoms = 0;
+    while let Some(atom) = read_atom(file, offset, end)? {
+        atoms += 1;
+        if atoms > 100_000 {
+            return Err("Video container contains too many metadata atoms".into());
+        }
+        if atom.kind == *b"mvhd" {
+            return Ok(Some((atom.payload_start, atom.end)));
+        }
+        offset = atom.end;
+    }
+    Ok(None)
+}
+
+fn read_u32(file: &mut fs::File) -> Result<u32, String> {
+    let mut bytes = [0; 4];
+    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+fn read_u64(file: &mut fs::File) -> Result<u64, String> {
+    let mut bytes = [0; 8];
+    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
 fn decode_heic(path: &Path) -> Result<DynamicImage, String> {
     let bytes = fs::read(path).map_err(|e| format!("Cannot read HEIC image: {e}"))?;
     let options = DecoderOptions::default()
@@ -298,7 +591,7 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::create_thumbnail;
+    use super::{create_thumbnail, read_movie_duration};
     use std::{collections::HashSet, env, fs};
 
     #[test]
@@ -333,5 +626,24 @@ mod tests {
                 .any(|extension| extension == "jpg" || extension == "jpeg"),
             "sample folder should include a JPEG image"
         );
+    }
+
+    #[test]
+    #[ignore = "set MEDIA_TEST_FOLDER to an approved read-only sample folder"]
+    fn read_sample_video_duration() {
+        let root = env::var_os("MEDIA_TEST_FOLDER").expect("MEDIA_TEST_FOLDER must be set");
+        let video = fs::read_dir(root)
+            .expect("sample folder should be readable")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|extension| {
+                        matches!(extension.to_ascii_lowercase().as_str(), "mov" | "mp4")
+                    })
+            })
+            .expect("sample folder should include a MOV or MP4");
+        assert!(read_movie_duration(&video).expect("sample video should have a movie header") > 0);
     }
 }

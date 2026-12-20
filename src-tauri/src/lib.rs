@@ -12,6 +12,7 @@ pub fn run() {
             scanner::cancel_scan,
             scanner::list_library_assets,
             media::get_asset_preview,
+            media::get_asset_image_path,
             media::get_asset_video_path
         ])
         .run(tauri::generate_context!())

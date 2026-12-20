@@ -597,25 +597,35 @@ The scanner only reads source paths. Index writes go to the app-local database. 
 
 No relationship is confirmed from filenames alone. AAE payloads are not parsed and rendered exports are not yet associated.
 
-The index view pages 100 rows at a time. Still-image previews are generated on demand; full-resolution viewing and video previews/playback are not implemented yet.
+The index view pages 100 rows at a time. Still-image previews are generated on demand; video previews are not implemented yet.
 
 ### Milestone 4 — Metadata and thumbnail pipeline (in progress)
 
 - [x] Added bounded still-image dimension inspection and thumbnail generation for JPEG, PNG, and HEIC/HEIF.
 - [x] Store generated PNG thumbnails in app cache and expose them through a narrow asset-ID command.
+- [x] Added a full-resolution photo viewer. JPEG/PNG files are served read-only through one-file asset scope; HEIC/HEIF is converted to PNG under app cache.
 - [x] Smoke-tested one sample per still-image extension found in the approved C: folder; previews were generated in memory and source files were not changed.
-- [ ] Extract capture dates and video duration.
+- [x] Added MOV/MP4 movie-header duration extraction, shown when opening a video.
+- [ ] Extract capture dates.
 - [ ] Add video posters and broader cache invalidation/cleanup.
 - [ ] Verify decoder behavior against the full representative sample set.
 
 `zune-heic` is MIT/Apache-2.0/Zlib licensed and has no C dependency, but its documented support is limited to 8-bit intra-coded HEVC stills and its notice says patent rights are not granted. Review that before redistribution. HEVC video playback remains undecided; FFmpeg tools were not found on PATH.
 
+### Milestone 5 — Gallery and photo viewer (in progress)
+
+- [x] Added a paged list of indexed photos/videos and per-item relationship status.
+- [x] Added a full-resolution still-image viewer with fit and zoom controls.
+- [ ] Add thumbnail grid layout, captured-date sorting, keyboard navigation, and large-library virtualisation.
+- [ ] Exercise the viewer in the desktop app.
+
 ### Milestone 6 — Video and Live Photo experience (in progress)
 
 - [x] Added an HTML video player using Tauri's asset protocol with per-file runtime scope.
+- [x] Read one MOV/MP4 header from the approved C: folder to verify duration parsing.
 - [x] Added a clear playback error state when the Windows WebView media runtime rejects a file.
 - [ ] Exercise MOV/MP4 playback and HEVC behavior with samples from the approved C: folder.
-- [ ] Add duration and poster thumbnails.
+- [ ] Add poster thumbnails.
 - [ ] Verify codec availability and redistribution requirements before claiming HEVC support.
 
 Next: validate previews through the desktop UI, then settle a MOV/HEVC playback path and packaging/licensing decision.

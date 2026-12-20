@@ -37,6 +37,17 @@ export type AssetPreview = {
   height: number;
 };
 
+export type FullImage = {
+  url: string;
+  width: number;
+  height: number;
+};
+
+export type VideoSource = {
+  url: string;
+  durationMs: number | null;
+};
+
 export async function chooseLibraryFolder(): Promise<string | null> {
   const selection = await open({ directory: true, multiple: false, title: "Choose a folder of photos and videos" });
   return typeof selection === "string" ? selection : null;
@@ -63,6 +74,12 @@ export function getAssetPreview(assetId: number): Promise<AssetPreview> {
   return invoke<AssetPreview>("get_asset_preview", { assetId });
 }
 
-export async function getAssetVideoUrl(assetId: number): Promise<string> {
-  return convertFileSrc(await invoke<string>("get_asset_video_path", { assetId }));
+export async function getFullImage(assetId: number): Promise<FullImage> {
+  const image = await invoke<{ path: string; width: number; height: number }>("get_asset_image_path", { assetId });
+  return { url: convertFileSrc(image.path), width: image.width, height: image.height };
+}
+
+export async function getAssetVideoUrl(assetId: number): Promise<VideoSource> {
+  const video = await invoke<{ path: string; durationMs: number | null }>("get_asset_video_path", { assetId });
+  return { url: convertFileSrc(video.path), durationMs: video.durationMs };
 }

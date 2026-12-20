@@ -1,6 +1,12 @@
-import { useState } from "react";
-import { cancelLibraryScan, chooseLibraryFolder, getAssetPreview, getAssetVideoUrl, listLibraryAssets, scanLibrary, type AssetPreview, type IndexedAsset, type ScanProgress, type ScanSummary } from "./lib/tauri";
+import { useEffect, useState } from "react";
+import { cancelLibraryScan, chooseLibraryFolder, getAssetPreview, getAssetVideoUrl, getFullImage, listLibraryAssets, scanLibrary, type AssetPreview, type FullImage, type IndexedAsset, type ScanProgress, type ScanSummary, type VideoSource } from "./lib/tauri";
 import "./App.css";
+
+function formatDuration(durationMs: number | null) {
+  if (durationMs === null) return null;
+  const seconds = Math.floor(durationMs / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
 
 function App() {
   const [folder, setFolder] = useState<string | null>(null);
@@ -15,10 +21,24 @@ function App() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [previews, setPreviews] = useState<Record<number, AssetPreview>>({});
   const [previewingId, setPreviewingId] = useState<number | null>(null);
-  const [videoUrls, setVideoUrls] = useState<Record<number, string>>({});
+  const [videoUrls, setVideoUrls] = useState<Record<number, VideoSource>>({});
   const [activeVideoId, setActiveVideoId] = useState<number | null>(null);
   const [loadingVideoId, setLoadingVideoId] = useState<number | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [viewerAsset, setViewerAsset] = useState<IndexedAsset | null>(null);
+  const [fullImage, setFullImage] = useState<FullImage | null>(null);
+  const [viewerScale, setViewerScale] = useState(1);
+  const [viewerLoading, setViewerLoading] = useState(false);
+  const [viewerError, setViewerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!viewerAsset) return;
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") setViewerAsset(null);
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [viewerAsset]);
 
   async function addFolder() {
     setChoosing(true);
@@ -95,14 +115,30 @@ function App() {
     }
   }
 
+  async function openImage(asset: IndexedAsset) {
+    setViewerAsset(asset);
+    setFullImage(null);
+    setViewerError(null);
+    setViewerLoading(true);
+    try {
+      const image = await getFullImage(asset.id);
+      setFullImage(image);
+      setViewerScale(Math.min((window.innerWidth - 96) / image.width, (window.innerHeight - 140) / image.height, 1));
+    } catch (cause) {
+      setViewerError(cause instanceof Error ? cause.message : "Could not open this photo.");
+    } finally {
+      setViewerLoading(false);
+    }
+  }
+
   async function playVideo(assetId: number) {
     setActiveVideoId(assetId);
     setVideoError(null);
     if (videoUrls[assetId]) return;
     setLoadingVideoId(assetId);
     try {
-      const url = await getAssetVideoUrl(assetId);
-      setVideoUrls((current) => ({ ...current, [assetId]: url }));
+      const video = await getAssetVideoUrl(assetId);
+      setVideoUrls((current) => ({ ...current, [assetId]: video }));
     } catch (cause) {
       setVideoError(cause instanceof Error ? cause.message : "Could not open this video.");
     } finally {
@@ -199,15 +235,19 @@ function App() {
                                 <>
                                   {previews[asset.id] && <img className="asset-preview" src={previews[asset.id].dataUrl} alt={asset.displayName} width={previews[asset.id].width} height={previews[asset.id].height} />}
                                   <button className="preview-button" type="button" onClick={() => showPreview(asset.id)} disabled={previewingId !== null}>{previewingId === asset.id ? "Loading preview…" : previews[asset.id] ? "Refresh preview" : "Preview"}</button>
+                                  <button className="preview-button" type="button" onClick={() => openImage(asset)} disabled={viewerLoading}>Open photo</button>
                                 </>
                               )}
                               {asset.mediaType === "video" && (
                                 <>
                                   <button className="preview-button" type="button" onClick={() => playVideo(asset.id)} disabled={loadingVideoId !== null}>{loadingVideoId === asset.id ? "Opening player…" : "Play video"}</button>
                                   {activeVideoId === asset.id && videoUrls[asset.id] && (
-                                    <video className="asset-video" controls preload="metadata" aria-label={`Video: ${asset.displayName}`} onError={() => setVideoError("Playback failed. This Windows media runtime may not have a decoder for the video codec.")} onCanPlay={() => setVideoError(null)}>
-                                      <source src={videoUrls[asset.id]} type={asset.extension.toLowerCase() === "mov" ? "video/quicktime" : "video/mp4"} />
-                                    </video>
+                                    <>
+                                      {formatDuration(videoUrls[asset.id].durationMs) && <div className="video-duration">Duration · {formatDuration(videoUrls[asset.id].durationMs)}</div>}
+                                      <video className="asset-video" controls preload="metadata" aria-label={`Video: ${asset.displayName}`} onError={() => setVideoError("Playback failed. This Windows media runtime may not have a decoder for the video codec.")} onCanPlay={() => setVideoError(null)}>
+                                        <source src={videoUrls[asset.id].url} type={asset.extension.toLowerCase() === "mov" ? "video/quicktime" : "video/mp4"} />
+                                      </video>
+                                    </>
                                   )}
                                   {activeVideoId === asset.id && videoError && <div className="scan-note" role="alert">{videoError}</div>}
                                 </>
@@ -234,6 +274,27 @@ function App() {
           )}
           <div className="supported-types">PHOTOS <i /> VIDEOS <i /> RELATED FILES</div>
         </div>
+        {viewerAsset && (
+          <div className="viewer-overlay" role="dialog" aria-modal="true" aria-labelledby="viewer-title">
+            <header className="viewer-toolbar">
+              <button className="viewer-close" type="button" onClick={() => setViewerAsset(null)} aria-label="Close photo viewer">×</button>
+              <div className="viewer-heading">
+                <h2 id="viewer-title">{viewerAsset.displayName}</h2>
+                {fullImage && <span>{fullImage.width.toLocaleString()} × {fullImage.height.toLocaleString()} px</span>}
+              </div>
+              <div className="zoom-controls">
+                <button type="button" onClick={() => setViewerScale((scale) => Math.max(scale / 1.25, 0.05))} aria-label="Zoom out">−</button>
+                <button type="button" onClick={() => fullImage && setViewerScale(Math.min((window.innerWidth - 96) / fullImage.width, (window.innerHeight - 140) / fullImage.height, 1))} aria-label="Fit photo">Fit</button>
+                <button type="button" onClick={() => setViewerScale((scale) => Math.min(scale * 1.25, 4))} aria-label="Zoom in">＋</button>
+              </div>
+            </header>
+            <div className="viewer-stage">
+              {viewerLoading && <div className="viewer-message">Preparing full-resolution photo…</div>}
+              {viewerError && <div className="viewer-message" role="alert">{viewerError}</div>}
+              {fullImage && <img className="viewer-image" src={fullImage.url} alt={viewerAsset.displayName} style={{ width: `${fullImage.width * viewerScale}px` }} />}
+            </div>
+          </div>
+        )}
       </section>
     </main>
   );
