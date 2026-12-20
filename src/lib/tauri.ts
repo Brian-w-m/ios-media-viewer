@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -31,6 +31,12 @@ export type IndexedAsset = {
   hasLivePhotoCandidate: boolean;
 };
 
+export type AssetPreview = {
+  dataUrl: string;
+  width: number;
+  height: number;
+};
+
 export async function chooseLibraryFolder(): Promise<string | null> {
   const selection = await open({ directory: true, multiple: false, title: "Choose a folder of photos and videos" });
   return typeof selection === "string" ? selection : null;
@@ -51,4 +57,12 @@ export function cancelLibraryScan(): Promise<boolean> {
 
 export function listLibraryAssets(path: string, offset: number): Promise<IndexedAsset[]> {
   return invoke<IndexedAsset[]>("list_library_assets", { path, offset });
+}
+
+export function getAssetPreview(assetId: number): Promise<AssetPreview> {
+  return invoke<AssetPreview>("get_asset_preview", { assetId });
+}
+
+export async function getAssetVideoUrl(assetId: number): Promise<string> {
+  return convertFileSrc(await invoke<string>("get_asset_video_path", { assetId }));
 }

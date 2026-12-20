@@ -1,3 +1,4 @@
+mod media;
 mod scanner;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
@@ -9,7 +10,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             scanner::scan_library,
             scanner::cancel_scan,
-            scanner::list_library_assets
+            scanner::list_library_assets,
+            media::get_asset_preview,
+            media::get_asset_video_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { cancelLibraryScan, chooseLibraryFolder, listLibraryAssets, scanLibrary, type IndexedAsset, type ScanProgress, type ScanSummary } from "./lib/tauri";
+import { cancelLibraryScan, chooseLibraryFolder, getAssetPreview, getAssetVideoUrl, listLibraryAssets, scanLibrary, type AssetPreview, type IndexedAsset, type ScanProgress, type ScanSummary } from "./lib/tauri";
 import "./App.css";
 
 function App() {
@@ -13,6 +13,12 @@ function App() {
   const [assets, setAssets] = useState<IndexedAsset[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [previews, setPreviews] = useState<Record<number, AssetPreview>>({});
+  const [previewingId, setPreviewingId] = useState<number | null>(null);
+  const [videoUrls, setVideoUrls] = useState<Record<number, string>>({});
+  const [activeVideoId, setActiveVideoId] = useState<number | null>(null);
+  const [loadingVideoId, setLoadingVideoId] = useState<number | null>(null);
+  const [videoError, setVideoError] = useState<string | null>(null);
 
   async function addFolder() {
     setChoosing(true);
@@ -23,6 +29,9 @@ function App() {
         setFolder(selected);
         setSummary(null);
         setAssets([]);
+        setPreviews({});
+        setVideoUrls({});
+        setActiveVideoId(null);
         setHasMore(false);
         setProgress({ examined: 0, mediaFiles: 0, sidecars: 0, skipped: 0 });
       }
@@ -40,6 +49,9 @@ function App() {
     setError(null);
     setSummary(null);
     setAssets([]);
+    setPreviews({});
+    setVideoUrls({});
+    setActiveVideoId(null);
     setHasMore(false);
     setProgress({ examined: 0, mediaFiles: 0, sidecars: 0, skipped: 0 });
     try {
@@ -67,6 +79,34 @@ function App() {
       setError(cause instanceof Error ? cause.message : "Could not load more indexed items.");
     } finally {
       setLoadingMore(false);
+    }
+  }
+
+  async function showPreview(assetId: number) {
+    setPreviewingId(assetId);
+    setError(null);
+    try {
+      const preview = await getAssetPreview(assetId);
+      setPreviews((current) => ({ ...current, [assetId]: preview }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not create this preview.");
+    } finally {
+      setPreviewingId(null);
+    }
+  }
+
+  async function playVideo(assetId: number) {
+    setActiveVideoId(assetId);
+    setVideoError(null);
+    if (videoUrls[assetId]) return;
+    setLoadingVideoId(assetId);
+    try {
+      const url = await getAssetVideoUrl(assetId);
+      setVideoUrls((current) => ({ ...current, [assetId]: url }));
+    } catch (cause) {
+      setVideoError(cause instanceof Error ? cause.message : "Could not open this video.");
+    } finally {
+      setLoadingVideoId(null);
     }
   }
 
@@ -155,6 +195,23 @@ function App() {
                                 {asset.hasAaeCandidate && <span className="asset-badge aae">AAE sidecar candidate · edit not rendered</span>}
                                 {asset.hasLivePhotoCandidate && <span className="asset-badge live">Possible Live Photo · unconfirmed</span>}
                               </div>
+                              {asset.mediaType === "image" && (
+                                <>
+                                  {previews[asset.id] && <img className="asset-preview" src={previews[asset.id].dataUrl} alt={asset.displayName} width={previews[asset.id].width} height={previews[asset.id].height} />}
+                                  <button className="preview-button" type="button" onClick={() => showPreview(asset.id)} disabled={previewingId !== null}>{previewingId === asset.id ? "Loading preview…" : previews[asset.id] ? "Refresh preview" : "Preview"}</button>
+                                </>
+                              )}
+                              {asset.mediaType === "video" && (
+                                <>
+                                  <button className="preview-button" type="button" onClick={() => playVideo(asset.id)} disabled={loadingVideoId !== null}>{loadingVideoId === asset.id ? "Opening player…" : "Play video"}</button>
+                                  {activeVideoId === asset.id && videoUrls[asset.id] && (
+                                    <video className="asset-video" controls preload="metadata" aria-label={`Video: ${asset.displayName}`} onError={() => setVideoError("Playback failed. This Windows media runtime may not have a decoder for the video codec.")} onCanPlay={() => setVideoError(null)}>
+                                      <source src={videoUrls[asset.id]} type={asset.extension.toLowerCase() === "mov" ? "video/quicktime" : "video/mp4"} />
+                                    </video>
+                                  )}
+                                  {activeVideoId === asset.id && videoError && <div className="scan-note" role="alert">{videoError}</div>}
+                                </>
+                              )}
                             </div>
                           </li>
                         ))}

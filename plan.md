@@ -557,10 +557,11 @@ The MVP is ready for an initial personal release when:
 - [x] Confirmed Node.js 26 and npm 11 are available.
 - [x] Confirmed WebView2 is present on this development machine.
 - [x] Installed Rust stable MSVC (rustc 1.100.1) and compiled the Tauri shell with `cargo check` on Windows.
-- [ ] Probe representative HEIC and MOV/HEVC samples from `D:\Iphone photos` read-only.
+- [x] Read-only decoder smoke check passed for representative JPEG, PNG, and HEIC files in `C:\Users\Brian\Downloads\202611_a`.
+- [ ] Probe MOV/HEVC samples from `C:\Users\Brian\Downloads\202611_a` read-only.
 - [ ] Decide codec packaging, licensing, and desktop E2E approach.
 
-The media folder is an approved read-only sample source. Do not write to it, move or rename files, or build code that performs those operations. No media files have been opened or changed.
+Use only `C:\Users\Brian\Downloads\202611_a` for media testing. Never access the D: drive media folder. Source files are read-only; no implementation code writes, moves, renames, or deletes them. Preview cache output is stored in app cache.
 
 ### Milestone 1 — Application shell and basic UI (in progress)
 
@@ -596,6 +597,25 @@ The scanner only reads source paths. Index writes go to the app-local database. 
 
 No relationship is confirmed from filenames alone. AAE payloads are not parsed and rendered exports are not yet associated.
 
-The initial index view pages 100 rows at a time and shows filenames plus relationship status. It does not display thumbnails or open media yet.
+The index view pages 100 rows at a time. Still-image previews are generated on demand; full-resolution viewing and video previews/playback are not implemented yet.
 
-Next: build-check this increment and exercise it on a small approved folder, then expose asset details before moving into metadata and thumbnails.
+### Milestone 4 — Metadata and thumbnail pipeline (in progress)
+
+- [x] Added bounded still-image dimension inspection and thumbnail generation for JPEG, PNG, and HEIC/HEIF.
+- [x] Store generated PNG thumbnails in app cache and expose them through a narrow asset-ID command.
+- [x] Smoke-tested one sample per still-image extension found in the approved C: folder; previews were generated in memory and source files were not changed.
+- [ ] Extract capture dates and video duration.
+- [ ] Add video posters and broader cache invalidation/cleanup.
+- [ ] Verify decoder behavior against the full representative sample set.
+
+`zune-heic` is MIT/Apache-2.0/Zlib licensed and has no C dependency, but its documented support is limited to 8-bit intra-coded HEVC stills and its notice says patent rights are not granted. Review that before redistribution. HEVC video playback remains undecided; FFmpeg tools were not found on PATH.
+
+### Milestone 6 — Video and Live Photo experience (in progress)
+
+- [x] Added an HTML video player using Tauri's asset protocol with per-file runtime scope.
+- [x] Added a clear playback error state when the Windows WebView media runtime rejects a file.
+- [ ] Exercise MOV/MP4 playback and HEVC behavior with samples from the approved C: folder.
+- [ ] Add duration and poster thumbnails.
+- [ ] Verify codec availability and redistribution requirements before claiming HEVC support.
+
+Next: validate previews through the desktop UI, then settle a MOV/HEVC playback path and packaging/licensing decision.
