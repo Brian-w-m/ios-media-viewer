@@ -550,4 +550,26 @@ The MVP is ready for an initial personal release when:
 
 ## Current status
 
-No implementation milestone is marked complete by this plan. The agent should inspect the repository and begin with **Milestone 0 — Repository and dependency validation**.
+### Milestone 0 — Repository and dependency validation (in progress)
+
+- [x] Confirmed the repository began with only this plan and a short README.
+- [x] Created the Tauri 2 + React/TypeScript/Vite shell using the official scaffold.
+- [x] Confirmed Node.js 26 and npm 11 are available.
+- [x] Confirmed WebView2 is present on this development machine.
+- [x] Installed Rust stable MSVC (rustc 1.100.1) and compiled the Tauri shell with `cargo check` on Windows.
+- [ ] Probe representative HEIC and MOV/HEVC samples from `D:\Iphone photos` read-only.
+- [ ] Decide codec packaging, licensing, and desktop E2E approach.
+
+The media folder is an approved read-only sample source. Do not write to it, move or rename files, or build code that performs those operations. No media files have been opened or changed.
+
+### Milestone 1 — Application shell and basic UI (in progress)
+
+- [x] Added the Tauri 2, React, TypeScript, and Vite application shell.
+- [x] Added the native folder picker and typed picker wrapper.
+- [x] Added an empty state, folder selection feedback, and picker error state.
+- [ ] Launch and exercise the native picker in the desktop window.
+- [ ] Add scan progress after the scanner exists.
+
+The selected folder path is displayed in the UI but is not persisted or scanned yet. Current validation: `npm run build`, `cargo check --manifest-path src-tauri/Cargo.toml`, and `cargo fmt --manifest-path src-tauri/Cargo.toml --check` pass. The desktop window has not yet been launched.
+
+Next: validate the desktop picker interaction, then complete the Milestone 0 media and packaging decisions before adding scanning or codec dependencies.

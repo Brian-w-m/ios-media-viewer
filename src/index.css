@@ -1,0 +1,4 @@
+:root { font-family: Inter, "Segoe UI", Arial, sans-serif; color: #30352e; background: #fbfaf7; font-synthesis: none; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; font-optical-sizing: auto; font-weight: 400; }
+* { box-sizing: border-box; }
+body { min-width: 320px; min-height: 100vh; margin: 0; }
+button { font: inherit; cursor: pointer; }
