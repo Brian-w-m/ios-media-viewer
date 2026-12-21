@@ -61,13 +61,13 @@ Do not merge files from different directories merely because their names match. 
 | Backend | Rust | Scanning, indexing, file association, metadata, cache, media orchestration, and application commands. |
 | Database | SQLite | Local asset/file index. Prefer a bundled SQLite build to avoid requiring a separately installed database. |
 | Images | `libheif` plus an appropriate Rust image pipeline | HEIC/HEIF decoding. Validate Windows packaging and codec support early. |
-| Video | FFmpeg | Video metadata, thumbnail/frame extraction, and playback support. Confirm the chosen build includes the required HEVC decoder and review licensing/redistribution obligations. |
+| Video | Bundled FFmpeg plus the WebView player | FFmpeg prepares a cached full-resolution H.264/AAC playback copy; NVIDIA NVENC is tried first, with CPU encoding as fallback. |
 | Frontend testing | Vitest + React Testing Library | Component and UI logic tests. |
 | Rust testing | `cargo test` | Unit and integration tests. |
 | Desktop E2E | WebdriverIO or a verified Tauri-compatible Playwright setup | Test the actual Windows desktop app. Validate tool compatibility before committing to one. |
 | CI | GitHub Actions, Windows runner | Tests, formatting, linting, and installer build. |
 
-The application backend should be Rust. FFmpeg and libheif may be native C/C++ libraries called by Rust; that does not require a separate application backend or service. Node.js is a development/build dependency for the frontend toolchain, not a runtime backend requirement.
+The application backend should be Rust. Node.js is a development/build dependency for the frontend toolchain, not a runtime backend requirement. This copy is for personal use; distribution packaging and licensing review are out of scope.
 
 ### Docker
 
@@ -558,7 +558,7 @@ The MVP is ready for an initial personal release when:
 - [x] Confirmed WebView2 is present on this development machine.
 - [x] Installed Rust stable MSVC (rustc 1.100.1) and compiled the Tauri shell with `cargo check` on Windows.
 - [x] Read-only decoder smoke check passed for representative JPEG, PNG, and HEIC files in `C:\Users\Brian\Downloads\202611_a`.
-- [ ] Probe MOV/HEVC samples from `C:\Users\Brian\Downloads\202611_a` read-only.
+- [x] Read a MOV/MP4 movie header from `C:\Users\Brian\Downloads\202611_a` read-only and verify duration extraction.
 - [ ] Decide codec packaging, licensing, and desktop E2E approach.
 
 Use only `C:\Users\Brian\Downloads\202611_a` for media testing. Never access the D: drive media folder. Source files are read-only; no implementation code writes, moves, renames, or deletes them. Preview cache output is stored in app cache.
@@ -569,7 +569,7 @@ Use only `C:\Users\Brian\Downloads\202611_a` for media testing. Never access the
 - [x] Added the native folder picker and typed picker wrapper.
 - [x] Added an empty state, folder selection feedback, and picker error state.
 - [x] Added scan progress and cancellation controls to the UI.
-- [ ] Launch and exercise the native picker and scan flow in the desktop window.
+- [x] Launch the native app window against the existing Vite server using an isolated WebView2 user-data directory. The window stayed running; picker and scan interaction still need manual exercise.
 
 The selected folder path is displayed in the UI. The desktop window has not yet been launched.
 
@@ -597,7 +597,7 @@ The scanner only reads source paths. Index writes go to the app-local database. 
 
 No relationship is confirmed from filenames alone. AAE payloads are not parsed and rendered exports are not yet associated.
 
-The index view pages 100 rows at a time. Still-image previews are generated on demand; video previews are not implemented yet.
+The index view pages 100 rows at a time. Still-image previews are generated on demand; visible video rows try to capture a poster from the same WebView media source used for playback. Posters are held in memory for the current session.
 
 ### Milestone 4 — Metadata and thumbnail pipeline (in progress)
 
@@ -606,8 +606,9 @@ The index view pages 100 rows at a time. Still-image previews are generated on d
 - [x] Added a full-resolution photo viewer. JPEG/PNG files are served read-only through one-file asset scope; HEIC/HEIF is converted to PNG under app cache.
 - [x] Smoke-tested one sample per still-image extension found in the approved C: folder; previews were generated in memory and source files were not changed.
 - [x] Added MOV/MP4 movie-header duration extraction, shown when opening a video.
+- [x] Added lazy video poster capture from the scoped Tauri asset URL using the WebView decoder; poster work is limited to two concurrent items and unsupported codecs show a per-item error.
 - [ ] Extract capture dates.
-- [ ] Add video posters and broader cache invalidation/cleanup.
+- [ ] Persist video posters in the app cache and add broader cache invalidation/cleanup.
 - [ ] Verify decoder behavior against the full representative sample set.
 
 `zune-heic` is MIT/Apache-2.0/Zlib licensed and has no C dependency, but its documented support is limited to 8-bit intra-coded HEVC stills and its notice says patent rights are not granted. Review that before redistribution. HEVC video playback remains undecided; FFmpeg tools were not found on PATH.
@@ -616,16 +617,19 @@ The index view pages 100 rows at a time. Still-image previews are generated on d
 
 - [x] Added a paged list of indexed photos/videos and per-item relationship status.
 - [x] Added a full-resolution still-image viewer with fit and zoom controls.
+- [x] Load still previews as rows approach the visible area, limiting preview decoding to two concurrent requests.
 - [ ] Add thumbnail grid layout, captured-date sorting, keyboard navigation, and large-library virtualisation.
 - [ ] Exercise the viewer in the desktop app.
 
 ### Milestone 6 — Video and Live Photo experience (in progress)
 
-- [x] Added an HTML video player using Tauri's asset protocol with per-file runtime scope.
-- [x] Read one MOV/MP4 header from the approved C: folder to verify duration parsing.
-- [x] Added a clear playback error state when the Windows WebView media runtime rejects a file.
-- [ ] Exercise MOV/MP4 playback and HEVC behavior with samples from the approved C: folder.
-- [ ] Add poster thumbnails.
-- [ ] Verify codec availability and redistribution requirements before claiming HEVC support.
+- [x] Added an FFmpeg 9.1 NVENC CUDA transcode path that creates a cached full-resolution H.264/AAC copy; CPU x264 is retried if NVENC is unavailable.
+- [x] Start preparing all indexed video playback copies after a successful scan, using two background workers and reporting completion/failure counts in the UI.
+- [x] Added a read-only opt-in HEVC MOV transcode smoke check using a sample in `C:\Users\Brian\Downloads\202611_a`.
+- [x] Confirmed the sample transcode produces a non-empty proxy smaller than its source.
+- [ ] Exercise transcoded in-app playback and audio in the desktop UI with the approved C: samples.
+- [ ] Exercise the transcoded in-app playback and audio in the desktop UI with the approved C: samples.
+- [ ] Improve video poster generation; the existing manual poster action still uses WebView decoding and can fail on HEVC.
+- [ ] Verify performance on long and high-resolution videos; decoded frames currently cross IPC as uncompressed RGBA.
 
-Next: validate previews through the desktop UI, then settle a MOV/HEVC playback path and packaging/licensing decision.
+Video source access reuses the existing indexed-path validation and reads the media file without modifying it. On the approved 10.5-second 4K/60 HEVC sample, NVIDIA NVENC produced a full-resolution H.264/AAC copy in 13.1 seconds (about 63 MB); CPU x264 with two threads took 41.5 seconds (about 44 MB). NVENC reduces CPU load and is about three times faster on this machine, with a modest increase in output size. Playback copies are stored under app cache and keyed by source asset ID, size, modification time, and transcode profile. The FFmpeg executable is about 110.6 MB. Personal-use dependency review only; no distribution build is planned.

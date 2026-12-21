@@ -13,6 +13,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::media;
+
 const REPARSE_POINT: u32 = 0x400;
 
 #[derive(Default)]
@@ -379,6 +381,17 @@ fn scan(root: PathBuf, app: AppHandle, cancelled: Arc<AtomicBool>) -> Result<Sca
             "UPDATE libraries SET scan_status = 'error' WHERE id = ?1",
             [library_id],
         );
+    }
+    if result.as_ref().is_ok_and(|summary| !summary.cancelled) {
+        let video_ids = db
+            .prepare("SELECT id FROM assets WHERE library_id = ?1 AND media_type = 'video'")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([library_id], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default();
+        media::queue_video_conversions(app, video_ids);
     }
     result
 }

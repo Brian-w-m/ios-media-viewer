@@ -25,6 +25,7 @@ serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 zune-heic = "0.5"
+paleo-player = "0.3.0"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -34,3 +35,24 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[profile.dev.package.paleo]
+opt-level = 3
+
+[profile.dev.package.paleo-hevc]
+opt-level = 3
+
+[profile.dev.package.paleo-player]
+opt-level = 3
+
+[profile.dev.package.paleo-video]
+opt-level = 3
+
+[profile.dev.package.paleo-audio]
+opt-level = 3
+
+[profile.dev.package.rusty_h265]
+opt-level = 3
+
+[profile.dev.package.rusty_h265-accel]
+opt-level = 3

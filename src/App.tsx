@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { cancelLibraryScan, chooseLibraryFolder, getAssetPreview, getAssetVideoUrl, getFullImage, listLibraryAssets, scanLibrary, type AssetPreview, type FullImage, type IndexedAsset, type ScanProgress, type ScanSummary, type VideoSource } from "./lib/tauri";
+import { useEffect, useRef, useState } from "react";
+import { cancelLibraryScan, chooseLibraryFolder, closeVideoPlayer, getAssetPreview, getAssetVideoUrl, getFullImage, listLibraryAssets, listenVideoConversionProgress, nextVideoFrame, openVideoPlayer, scanLibrary, seekVideoPlayer, setVideoPlaying, type AssetPreview, type FullImage, type IndexedAsset, type NativeVideoInfo, type ScanProgress, type ScanSummary, type VideoConversionProgress } from "./lib/tauri";
 import "./App.css";
 
 function formatDuration(durationMs: number | null) {
@@ -15,16 +15,26 @@ function App() {
   const [scanning, setScanning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [progress, setProgress] = useState<ScanProgress>({ examined: 0, mediaFiles: 0, sidecars: 0, skipped: 0 });
+  const [conversionProgress, setConversionProgress] = useState<VideoConversionProgress | null>(null);
   const [summary, setSummary] = useState<ScanSummary | null>(null);
   const [assets, setAssets] = useState<IndexedAsset[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [previews, setPreviews] = useState<Record<number, AssetPreview>>({});
   const [previewingId, setPreviewingId] = useState<number | null>(null);
-  const [videoUrls, setVideoUrls] = useState<Record<number, VideoSource>>({});
+  const assetListRef = useRef<HTMLUListElement>(null);
+  const requestedPreviews = useRef(new Set<number>());
+  const previewQueue = useRef<number[]>([]);
+  const activePreviews = useRef(0);
   const [activeVideoId, setActiveVideoId] = useState<number | null>(null);
+  const [videoInfo, setVideoInfo] = useState<NativeVideoInfo | null>(null);
+  const [videoPlaying, setVideoPlayingState] = useState(false);
+  const [videoPositionMs, setVideoPositionMs] = useState(0);
   const [loadingVideoId, setLoadingVideoId] = useState<number | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [browserVideoUrl, setBrowserVideoUrl] = useState<string | null>(null);
+  const videoCanvasRef = useRef<HTMLCanvasElement>(null);
+  const softwareFallbackStarted = useRef(false);
   const [viewerAsset, setViewerAsset] = useState<IndexedAsset | null>(null);
   const [fullImage, setFullImage] = useState<FullImage | null>(null);
   const [viewerScale, setViewerScale] = useState(1);
@@ -40,18 +50,97 @@ function App() {
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [viewerAsset]);
 
+  useEffect(() => {
+    const list = assetListRef.current;
+    if (!list) return;
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const assetId = Number((entry.target as HTMLElement).dataset.previewId);
+        observer.unobserve(entry.target);
+        if (Number.isInteger(assetId)) queuePreview(assetId);
+      }
+    }, { root: list, rootMargin: "120px" });
+    list.querySelectorAll("[data-preview-id]").forEach((item) => observer.observe(item));
+    return () => observer.disconnect();
+  }, [assets]);
+
+  useEffect(() => () => { void closeVideoPlayer(); }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listenVideoConversionProgress(setConversionProgress).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  async function drawNativeVideoFrame() {
+    const packet = await nextVideoFrame();
+    if (packet.byteLength < 16) return;
+    const header = new DataView(packet);
+    const width = header.getUint32(0, true);
+    const height = header.getUint32(4, true);
+    const positionMs = header.getUint32(8, true);
+    const playbackState = header.getUint32(12, true);
+    setVideoPositionMs(positionMs);
+    if (playbackState === 2) setVideoPlayingState(false);
+    if (!width || !height) return;
+    if (width * height > 32_000_000 || packet.byteLength !== 16 + width * height * 4) {
+      throw new Error("The decoder returned an invalid video frame.");
+    }
+    const canvas = videoCanvasRef.current;
+    if (!canvas) throw new Error("The video display is not ready yet.");
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("The WebView could not create a 2D video display.");
+    canvas.width = width;
+    canvas.height = height;
+    context.putImageData(new ImageData(new Uint8ClampedArray(packet, 16), width, height), 0, 0);
+  }
+
+  useEffect(() => {
+    if (!videoInfo || !videoPlaying || activeVideoId === null) return;
+    let stopped = false;
+    let animation = 0;
+    async function updateFrame() {
+      if (stopped) return;
+      try {
+        await drawNativeVideoFrame();
+      } catch (cause) {
+        setVideoError(cause instanceof Error ? cause.message : "Video decoding failed.");
+        setVideoPlayingState(false);
+        return;
+      }
+      if (!stopped) animation = requestAnimationFrame(updateFrame);
+    }
+    void updateFrame();
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(animation);
+    };
+  }, [activeVideoId, videoInfo, videoPlaying]);
+
   async function addFolder() {
     setChoosing(true);
     setError(null);
     try {
       const selected = await chooseLibraryFolder();
       if (selected) {
+        requestedPreviews.current.clear();
         setFolder(selected);
         setSummary(null);
         setAssets([]);
         setPreviews({});
-        setVideoUrls({});
+        void closeVideoPlayer();
+        setBrowserVideoUrl(null);
         setActiveVideoId(null);
+        setVideoInfo(null);
+        setVideoPlayingState(false);
         setHasMore(false);
         setProgress({ examined: 0, mediaFiles: 0, sidecars: 0, skipped: 0 });
       }
@@ -68,10 +157,15 @@ function App() {
     setCancelling(false);
     setError(null);
     setSummary(null);
+    setConversionProgress(null);
     setAssets([]);
+    requestedPreviews.current.clear();
     setPreviews({});
-    setVideoUrls({});
+    void closeVideoPlayer();
+    setBrowserVideoUrl(null);
     setActiveVideoId(null);
+    setVideoInfo(null);
+    setVideoPlayingState(false);
     setHasMore(false);
     setProgress({ examined: 0, mediaFiles: 0, sidecars: 0, skipped: 0 });
     try {
@@ -115,6 +209,24 @@ function App() {
     }
   }
 
+  function queuePreview(assetId: number) {
+    if (requestedPreviews.current.has(assetId)) return;
+    requestedPreviews.current.add(assetId);
+    previewQueue.current.push(assetId);
+    startQueuedPreviews();
+  }
+
+  function startQueuedPreviews() {
+    while (activePreviews.current < 2 && previewQueue.current.length > 0) {
+      const nextId = previewQueue.current.shift()!;
+      activePreviews.current += 1;
+      void showPreview(nextId).finally(() => {
+        activePreviews.current -= 1;
+        startQueuedPreviews();
+      });
+    }
+  }
+
   async function openImage(asset: IndexedAsset) {
     setViewerAsset(asset);
     setFullImage(null);
@@ -133,16 +245,58 @@ function App() {
 
   async function playVideo(assetId: number) {
     setActiveVideoId(assetId);
+    setBrowserVideoUrl(null);
+    softwareFallbackStarted.current = false;
+    setVideoInfo(null);
+    setVideoPositionMs(0);
+    setVideoPlayingState(false);
     setVideoError(null);
-    if (videoUrls[assetId]) return;
     setLoadingVideoId(assetId);
     try {
-      const video = await getAssetVideoUrl(assetId);
-      setVideoUrls((current) => ({ ...current, [assetId]: video }));
+      await closeVideoPlayer();
+      const source = await getAssetVideoUrl(assetId);
+      setBrowserVideoUrl(source.url);
     } catch (cause) {
       setVideoError(cause instanceof Error ? cause.message : "Could not open this video.");
     } finally {
       setLoadingVideoId(null);
+    }
+  }
+
+  async function fallBackToSoftwareVideo(assetId: number) {
+    if (softwareFallbackStarted.current) return;
+    softwareFallbackStarted.current = true;
+    setBrowserVideoUrl(null);
+    setLoadingVideoId(assetId);
+    setVideoError("Windows could not decode this video. Trying slower software playback.");
+    try {
+      const info = await openVideoPlayer(assetId);
+      setVideoInfo(info);
+      setVideoPlayingState(true);
+    } catch (cause) {
+      setVideoError(cause instanceof Error ? cause.message : "Could not open this video.");
+    } finally {
+      setLoadingVideoId(null);
+    }
+  }
+
+  async function toggleVideoPlayback() {
+    const next = !videoPlaying;
+    try {
+      await setVideoPlaying(next);
+      setVideoPlayingState(next);
+    } catch (cause) {
+      setVideoError(cause instanceof Error ? cause.message : "Could not change playback state.");
+    }
+  }
+
+  async function seekVideo(positionMs: number) {
+    setVideoPositionMs(positionMs);
+    try {
+      await seekVideoPlayer(positionMs);
+      if (!videoPlaying) await drawNativeVideoFrame();
+    } catch (cause) {
+      setVideoError(cause instanceof Error ? cause.message : "Could not seek in this video.");
     }
   }
 
@@ -202,12 +356,14 @@ function App() {
                 <div className="scan-panel" role="status" aria-live="polite">
                   <div className="scan-heading"><span className="scan-spinner" />{cancelling ? "Stopping scan…" : "Scanning folder…"}</div>
                   <div className="scan-counts">{progress.examined.toLocaleString()} checked · {progress.mediaFiles.toLocaleString()} photos and videos · {progress.sidecars.toLocaleString()} AAE sidecars</div>
+                  {conversionProgress && <div className="scan-note">MP4 playback copies: {Math.max(0, conversionProgress.completed - conversionProgress.failed).toLocaleString()} / {conversionProgress.total.toLocaleString()} ready{conversionProgress.failed > 0 ? ` · ${conversionProgress.failed} failed` : conversionProgress.completed < conversionProgress.total ? " · converting in background" : ""}</div>}
                   <button className="cancel-button" type="button" onClick={cancelScan} disabled={cancelling}>Cancel scan</button>
                 </div>
               ) : summary ? (
                 <div className="scan-panel" role="status">
                   <strong>{summary.cancelled ? "Scan cancelled" : summary.partial ? "Scan finished with some unreadable items" : "Scan complete"}</strong>
                   <div className="scan-counts">{summary.indexedFiles.toLocaleString()} files indexed · {summary.mediaFiles.toLocaleString()} photos and videos · {summary.sidecars.toLocaleString()} AAE sidecars · {summary.otherFiles.toLocaleString()} other files</div>
+                  {conversionProgress && <div className="scan-note">MP4 playback copies: {Math.max(0, conversionProgress.completed - conversionProgress.failed).toLocaleString()} / {conversionProgress.total.toLocaleString()} ready{conversionProgress.failed > 0 ? ` · ${conversionProgress.failed} failed` : conversionProgress.completed < conversionProgress.total ? " · converting in background" : ""}</div>}
                   {(summary.aaeCandidates > 0 || summary.livePhotoCandidates > 0) && (
                     <div className="scan-note">
                       {summary.aaeCandidates > 0 && `${summary.aaeCandidates.toLocaleString()} possible AAE sidecar matches. `}
@@ -220,9 +376,9 @@ function App() {
                   {assets.length > 0 ? (
                     <section className="asset-list-section" aria-label="Indexed media">
                       <h2>Indexed media</h2>
-                      <ul className="asset-list">
+                      <ul className="asset-list" ref={assetListRef}>
                         {assets.map((asset) => (
-                          <li key={asset.id} className="asset-row">
+                          <li key={asset.id} className="asset-row" data-preview-id={asset.mediaType === "image" ? asset.id : undefined}>
                             <span className={`asset-icon ${asset.mediaType}`} aria-hidden="true">{asset.mediaType === "video" ? "▶" : "▧"}</span>
                             <div className="asset-main">
                               <strong>{asset.displayName}</strong>
@@ -240,13 +396,17 @@ function App() {
                               )}
                               {asset.mediaType === "video" && (
                                 <>
-                                  <button className="preview-button" type="button" onClick={() => playVideo(asset.id)} disabled={loadingVideoId !== null}>{loadingVideoId === asset.id ? "Opening player…" : "Play video"}</button>
-                                  {activeVideoId === asset.id && videoUrls[asset.id] && (
+                                  <button className="preview-button" type="button" onClick={() => playVideo(asset.id)} disabled={loadingVideoId !== null}>{loadingVideoId === asset.id ? "Preparing playback…" : "Play video"}</button>
+                                  {activeVideoId === asset.id && browserVideoUrl && <video className="asset-video" src={browserVideoUrl} controls autoPlay playsInline preload="auto" aria-label={`Video: ${asset.displayName}`} onError={() => void fallBackToSoftwareVideo(asset.id)} />}
+                                  {activeVideoId === asset.id && videoInfo && <canvas ref={videoCanvasRef} className="asset-video" aria-label={`Video: ${asset.displayName}`} />}
+                                  {activeVideoId === asset.id && loadingVideoId === asset.id && <div className="scan-note" role="status">Converting to an MP4 playback copy…</div>}
+                                  {activeVideoId === asset.id && videoInfo && (
                                     <>
-                                      {formatDuration(videoUrls[asset.id].durationMs) && <div className="video-duration">Duration · {formatDuration(videoUrls[asset.id].durationMs)}</div>}
-                                      <video className="asset-video" controls preload="metadata" aria-label={`Video: ${asset.displayName}`} onError={() => setVideoError("Playback failed. This Windows media runtime may not have a decoder for the video codec.")} onCanPlay={() => setVideoError(null)}>
-                                        <source src={videoUrls[asset.id].url} type={asset.extension.toLowerCase() === "mov" ? "video/quicktime" : "video/mp4"} />
-                                      </video>
+                                      <div className="video-duration">{formatDuration(videoPositionMs)} / {formatDuration(videoInfo.durationMs)} · {videoInfo.width.toLocaleString()} × {videoInfo.height.toLocaleString()}{videoInfo.hasAudio ? " · Audio" : ""}</div>
+                                      <div className="video-controls">
+                                        <button className="preview-button" type="button" onClick={toggleVideoPlayback}>{videoPlaying ? "Pause" : "Play"}</button>
+                                        <input aria-label="Seek video" type="range" min="0" max={videoInfo.durationMs ?? 0} value={Math.min(videoPositionMs, videoInfo.durationMs ?? videoPositionMs)} onChange={(event) => void seekVideo(Number(event.currentTarget.value))} disabled={!videoInfo.durationMs} />
+                                      </div>
                                     </>
                                   )}
                                   {activeVideoId === asset.id && videoError && <div className="scan-note" role="alert">{videoError}</div>}

@@ -1,14 +1,19 @@
+use std::process::Command;
 use std::{
     fs,
     io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize, mpsc},
+    thread,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageBuffer, ImageFormat, ImageReader, Rgba};
+use paleo_player::{Player, PlayerOptions, PlayerState};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager, State, ipc::Response};
 use zune_heic::{
     HeifDecoder,
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
@@ -17,6 +22,8 @@ use zune_heic::{
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const THUMBNAIL_EDGE: u32 = 768;
+const VIDEO_FRAME_EDGE: u32 = 960;
+static VIDEO_PROXY_LOCKS: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +46,410 @@ pub struct AssetImage {
 pub struct AssetVideo {
     path: String,
     duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoConversionProgress {
+    total: usize,
+    completed: usize,
+    failed: usize,
+}
+
+pub fn queue_video_conversions(app: AppHandle, asset_ids: Vec<i64>) {
+    if asset_ids.is_empty() {
+        return;
+    }
+    let total = asset_ids.len();
+    let _ = app.emit(
+        "video-conversion-progress",
+        VideoConversionProgress {
+            total,
+            completed: 0,
+            failed: 0,
+        },
+    );
+    let asset_ids = Arc::new(asset_ids);
+    let next = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    for _ in 0..total.min(2) {
+        let app = app.clone();
+        let asset_ids = asset_ids.clone();
+        let next = next.clone();
+        let completed = completed.clone();
+        let failed = failed.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(asset_id) = asset_ids.get(index) else {
+                    break;
+                };
+                if tauri::async_runtime::block_on(prepare_video_playback(app.clone(), *asset_id))
+                    .is_err()
+                {
+                    failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = app.emit(
+                    "video-conversion-progress",
+                    VideoConversionProgress {
+                        total,
+                        completed: completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                        failed: failed.load(std::sync::atomic::Ordering::Relaxed),
+                    },
+                );
+            }
+        });
+    }
+}
+
+#[derive(Default)]
+pub struct VideoPlayerState(Mutex<Option<mpsc::Sender<VideoCommand>>>);
+
+enum VideoCommand {
+    NextFrame(mpsc::SyncSender<Result<Vec<u8>, String>>),
+    SetPlaying(bool, mpsc::SyncSender<Result<(), String>>),
+    Seek(u64, mpsc::SyncSender<Result<(), String>>),
+    Close,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoPlayerInfo {
+    duration_ms: Option<u64>,
+    width: u32,
+    height: u32,
+    has_audio: bool,
+}
+
+#[tauri::command]
+pub async fn open_video_player(
+    app: AppHandle,
+    state: State<'_, VideoPlayerState>,
+    asset_id: i64,
+) -> Result<VideoPlayerInfo, String> {
+    let source = get_asset_video_path(app, asset_id).await?;
+    if let Some(previous) = state
+        .0
+        .lock()
+        .map_err(|_| "Video player state is unavailable")?
+        .take()
+    {
+        let _ = previous.send(VideoCommand::Close);
+    }
+    let path = source.path;
+    let (command_tx, command_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("stillroom-video-player".into())
+        .spawn(move || run_video_player(path, command_rx, ready_tx))
+        .map_err(|error| format!("Could not start video decoder: {error}"))?;
+    let info = tauri::async_runtime::spawn_blocking(move || ready_rx.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())??;
+    *state
+        .0
+        .lock()
+        .map_err(|_| "Video player state is unavailable")? = Some(command_tx);
+    Ok(info)
+}
+
+fn run_video_player(
+    path: String,
+    commands: mpsc::Receiver<VideoCommand>,
+    ready: mpsc::SyncSender<Result<VideoPlayerInfo, String>>,
+) {
+    let mut player = match Player::open_with(&path, &PlayerOptions::new().with_autoplay(true)) {
+        Ok(player) => player,
+        Err(error) => {
+            let _ = ready.send(Err(format!("Could not open video: {error}")));
+            return;
+        }
+    };
+    let info = player.info();
+    if !info.has_video() {
+        let _ = ready.send(Err(info
+            .video_error()
+            .unwrap_or("No supported video decoder is available.")
+            .to_owned()));
+        return;
+    }
+    let info = VideoPlayerInfo {
+        duration_ms: player
+            .duration()
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64),
+        width: info.width(),
+        height: info.height(),
+        has_audio: info.has_audio(),
+    };
+    if ready.send(Ok(info)).is_err() {
+        return;
+    }
+    let epoch = Instant::now();
+    while let Ok(command) = commands.recv() {
+        match command {
+            VideoCommand::NextFrame(reply) => {
+                let _ = reply.send(read_next_video_frame(&mut player, epoch));
+            }
+            VideoCommand::SetPlaying(playing, reply) => {
+                let result = if playing {
+                    player.play().map_err(|error| error.to_string())
+                } else {
+                    player.pause();
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            VideoCommand::Seek(position_ms, reply) => {
+                let _ = reply.send(
+                    player
+                        .seek(Duration::from_millis(position_ms))
+                        .map_err(|error| error.to_string()),
+                );
+            }
+            VideoCommand::Close => break,
+        }
+    }
+}
+
+fn read_next_video_frame(player: &mut Player, epoch: Instant) -> Result<Vec<u8>, String> {
+    let update = player
+        .update(epoch.elapsed())
+        .map_err(|error| format!("Video decode failed: {error}"))?;
+    let frame = if update.frame_changed() {
+        player
+            .frame()
+            .map(|frame| {
+                let pixels = ImageBuffer::<Rgba<u8>, _>::from_raw(
+                    frame.width(),
+                    frame.height(),
+                    frame.pixels().to_vec(),
+                )
+                .ok_or_else(|| "The decoder returned an invalid video frame.".to_owned())?;
+                Ok::<_, String>(image::imageops::thumbnail(
+                    &pixels,
+                    VIDEO_FRAME_EDGE,
+                    VIDEO_FRAME_EDGE,
+                ))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let (width, height) = frame.as_ref().map_or((0, 0), |frame| frame.dimensions());
+    let state = match update.state() {
+        PlayerState::Paused => 0_u32,
+        PlayerState::Playing => 1,
+        PlayerState::Ended => 2,
+    };
+    let mut bytes = Vec::with_capacity(16 + frame.as_ref().map_or(0, |frame| frame.as_raw().len()));
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.extend_from_slice(
+        &(update.position().as_millis().min(u32::MAX as u128) as u32).to_le_bytes(),
+    );
+    bytes.extend_from_slice(&state.to_le_bytes());
+    if let Some(frame) = frame {
+        bytes.extend_from_slice(frame.as_raw());
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub async fn next_video_frame(state: State<'_, VideoPlayerState>) -> Result<Response, String> {
+    let sender = {
+        let player = state
+            .0
+            .lock()
+            .map_err(|_| "Video player state is unavailable")?;
+        player.clone().ok_or("No video is open")?
+    };
+    let (reply, response) = mpsc::sync_channel(1);
+    sender
+        .send(VideoCommand::NextFrame(reply))
+        .map_err(|error| error.to_string())?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || response.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())??;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn set_video_playing(
+    state: State<'_, VideoPlayerState>,
+    playing: bool,
+) -> Result<(), String> {
+    send_video_command(&state, move |reply| {
+        VideoCommand::SetPlaying(playing, reply)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn seek_video_player(
+    state: State<'_, VideoPlayerState>,
+    position_ms: u64,
+) -> Result<(), String> {
+    send_video_command(&state, move |reply| VideoCommand::Seek(position_ms, reply)).await
+}
+
+async fn send_video_command(
+    state: &State<'_, VideoPlayerState>,
+    command: impl FnOnce(mpsc::SyncSender<Result<(), String>>) -> VideoCommand + Send + 'static,
+) -> Result<(), String> {
+    let sender = state
+        .0
+        .lock()
+        .map_err(|_| "Video player state is unavailable")?
+        .clone()
+        .ok_or("No video is open")?;
+    let (reply, response) = mpsc::sync_channel(1);
+    sender
+        .send(command(reply))
+        .map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || response.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn close_video_player(state: State<'_, VideoPlayerState>) -> Result<(), String> {
+    if let Some(sender) = state
+        .0
+        .lock()
+        .map_err(|_| "Video player state is unavailable")?
+        .take()
+    {
+        let _ = sender.send(VideoCommand::Close);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn prepare_video_playback(app: AppHandle, asset_id: i64) -> Result<AssetVideo, String> {
+    let source = get_asset_video_path(app.clone(), asset_id).await?;
+    let ffmpeg = ffmpeg_executable(&app)?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| error.to_string())?
+        .join("video-proxies");
+    tauri::async_runtime::spawn_blocking(move || {
+        let source_path = PathBuf::from(&source.path);
+        let metadata = fs::metadata(&source_path).map_err(|error| error.to_string())?;
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_secs());
+        fs::create_dir_all(&cache_dir).map_err(|error| error.to_string())?;
+        let name = format!("asset-{asset_id}-{}-{modified}-nvenc-v3", metadata.len());
+        let proxy = cache_dir.join(format!("{name}.mp4"));
+        let proxy_locks =
+            VIDEO_PROXY_LOCKS.get_or_init(|| (0..64).map(|_| Mutex::new(())).collect());
+        let _proxy_guard = proxy_locks[asset_id as usize % proxy_locks.len()]
+            .lock()
+            .map_err(|_| "Video conversion state is unavailable")?;
+        if !proxy.is_file() {
+            let temporary = cache_dir.join(format!("{name}-{}.tmp.mp4", std::process::id()));
+            let _ = fs::remove_file(&temporary);
+            transcode_video_proxy(&ffmpeg, &source.path, &temporary)?;
+            fs::rename(&temporary, &proxy).map_err(|error| {
+                let _ = fs::remove_file(&temporary);
+                format!("Could not cache the playback copy: {error}")
+            })?;
+        }
+        app.asset_protocol_scope()
+            .allow_file(&proxy)
+            .map_err(|error| format!("Could not open the MP4 playback copy: {error}"))?;
+        Ok(AssetVideo {
+            path: proxy
+                .to_str()
+                .ok_or("Playback path cannot be represented as Unicode")?
+                .to_owned(),
+            duration_ms: source.duration_ms,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn ffmpeg_executable(app: &AppHandle) -> Result<PathBuf, String> {
+    let development = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("ffmpeg.exe");
+    app.path()
+        .resource_dir()
+        .ok()
+        .and_then(|root| {
+            [root.join("ffmpeg.exe"), root.join("resources/ffmpeg.exe")]
+                .into_iter()
+                .find(|path| path.is_file())
+        })
+        .or_else(|| development.is_file().then_some(development))
+        .ok_or_else(|| "FFmpeg is missing from the app resources.".into())
+}
+
+fn transcode_video_proxy(ffmpeg: &Path, input: &str, output: &Path) -> Result<(), String> {
+    for attempt in 0..3 {
+        let mut command = Command::new(ffmpeg);
+        command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+        if attempt == 0 {
+            command.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        } else if attempt == 1 {
+            command.args(["-hwaccel", "d3d11va"]);
+        }
+        command
+            .arg("-i")
+            .arg(input)
+            .args(["-map", "0:v:0", "-map", "0:a?"]);
+        if attempt == 0 {
+            command.args([
+                "-vf",
+                "scale_cuda=format=nv12",
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p1",
+                "-rc",
+                "vbr",
+                "-cq",
+                "30",
+                "-b:v",
+                "0",
+            ]);
+        } else {
+            command.args([
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-threads", "2",
+                "-pix_fmt", "yuv420p",
+            ]);
+        }
+        command
+            .args(["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
+            .arg(output);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let result = command
+            .output()
+            .map_err(|error| format!("Could not run FFmpeg: {error}"))?;
+        if result.status.success() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(output);
+        if attempt == 2 {
+            return Err(format!(
+                "FFmpeg could not prepare this video: {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            ));
+        }
+    }
+    unreachable!()
 }
 
 #[tauri::command]
@@ -591,8 +1002,17 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_thumbnail, read_movie_duration};
-    use std::{collections::HashSet, env, fs};
+    use super::{
+        VIDEO_FRAME_EDGE, create_thumbnail, read_movie_duration, read_next_video_frame,
+        transcode_video_proxy,
+    };
+    use std::{
+        collections::HashSet,
+        env, fs,
+        path::Path,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     #[ignore = "set MEDIA_TEST_FOLDER to an approved read-only sample folder"]
@@ -645,5 +1065,98 @@ mod tests {
             })
             .expect("sample folder should include a MOV or MP4");
         assert!(read_movie_duration(&video).expect("sample video should have a movie header") > 0);
+    }
+
+    #[test]
+    #[ignore = "set MEDIA_TEST_FOLDER to an approved read-only sample folder"]
+    fn decode_sample_video_with_paleo() {
+        use paleo_player::{Player, PlayerOptions};
+        let root = env::var_os("MEDIA_TEST_FOLDER").expect("MEDIA_TEST_FOLDER must be set");
+        let video = fs::read_dir(root)
+            .expect("sample folder should be readable")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mov"))
+                    && fs::metadata(path).is_ok_and(|metadata| metadata.len() > 10_000_000)
+                    && fs::metadata(path).is_ok_and(|metadata| metadata.len() > 10_000_000)
+            })
+            .expect("sample folder should include an HEVC MOV");
+        let mut player = Player::open_with(&video, &PlayerOptions::new().with_autoplay(true))
+            .expect("Paleo should open the sample video");
+        eprintln!("Audio output enabled: {}", player.info().has_audio());
+        assert!(
+            player.info().has_video(),
+            "Paleo should find a video decoder"
+        );
+        let epoch = Instant::now();
+        let started = Instant::now();
+        let mut frames = 0;
+        for _ in 0..1200 {
+            let packet =
+                read_next_video_frame(&mut player, epoch).expect("sample video should decode");
+            if packet.len() > 16 {
+                let width = u32::from_le_bytes(packet[0..4].try_into().unwrap());
+                let height = u32::from_le_bytes(packet[4..8].try_into().unwrap());
+                assert!(width > 0 && height > 0);
+                assert!(width <= VIDEO_FRAME_EDGE && height <= VIDEO_FRAME_EDGE);
+                assert_eq!(packet.len(), 16 + width as usize * height as usize * 4);
+                frames += 1;
+                eprintln!(
+                    "Decoded frame {frames} at {:.2}s",
+                    started.elapsed().as_secs_f64()
+                );
+                if frames == 10 {
+                    eprintln!(
+                        "Decoded 10 HEVC frames in {:.2}s ({:.1} fps)",
+                        started.elapsed().as_secs_f64(),
+                        frames as f64 / started.elapsed().as_secs_f64()
+                    );
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+        eprintln!(
+            "Decoded {frames} frames in {:.2}s; player position {:.2}s",
+            started.elapsed().as_secs_f64(),
+            player.position().as_secs_f64()
+        );
+        assert!(frames > 0, "Paleo did not produce an RGBA video frame");
+    }
+
+    #[test]
+    #[ignore = "set MEDIA_TEST_FOLDER to an approved read-only sample folder"]
+    fn transcode_sample_video_with_ffmpeg() {
+        let root = env::var_os("MEDIA_TEST_FOLDER").expect("MEDIA_TEST_FOLDER must be set");
+        let video = fs::read_dir(root)
+            .expect("sample folder should be readable")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mov"))
+                    && fs::read(path).is_ok_and(|bytes| {
+                        bytes.windows(4).any(|tag| tag == b"hvc1" || tag == b"hev1")
+                    })
+            })
+            .expect("sample folder should include an HEVC MOV");
+        let ffmpeg = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("ffmpeg.exe");
+        let proxy = env::temp_dir().join(format!("stillroom-proxy-{}.mp4", std::process::id()));
+        let _ = fs::remove_file(&proxy);
+        transcode_video_proxy(
+            &ffmpeg,
+            video.to_str().expect("sample path should be Unicode"),
+            &proxy,
+        )
+        .expect("FFmpeg should transcode the sample");
+        let proxy_size = fs::metadata(&proxy).expect("proxy should exist").len();
+        assert!(proxy_size > 0 && proxy_size < fs::metadata(&video).unwrap().len());
+        fs::remove_file(proxy).expect("temporary proxy should be removed");
     }
 }
